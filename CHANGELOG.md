@@ -10,6 +10,7 @@ others to read (`mixenc.json`, `repo.json`, the doctor's `--json` report) carry 
 
 ### Added
 
+- Keep a mirror compilation database and clangd index for each lazymsbuild solution configuration.
 - Stage 1: the judgement (one encoding per file), the mirror (checked line by line before it is
   written), the mirror database (paths moved, response files written out, charset options taken
   out, invariant 6 checked), the include folders outside the repository, the toolchain scan, and

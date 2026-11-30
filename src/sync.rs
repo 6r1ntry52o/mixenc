@@ -33,6 +33,10 @@ pub struct RepoState {
     pub path_mappings: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<DbState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_db_dir: Option<String>,
     #[serde(default)]
     pub toolchain_dirs: Vec<String>,
     #[serde(default)]
@@ -88,22 +92,80 @@ pub struct RepoSync {
     pub state: RepoState,
 }
 
-/// Where the repository's database is, and lazymsbuild's profile when it says.
-pub fn locate_db(repo: &RepoPaths) -> (Option<PathBuf>, Option<String>) {
+/// Where the repository's database is, and lazymsbuild's solution and profile when it says.
+pub fn locate_db(repo: &RepoPaths) -> (Option<PathBuf>, Option<PathBuf>, Option<String>) {
     if let Some(db) = &repo.db {
         let file = if db.is_dir() { db.join("compile_commands.json") } else { db.clone() };
-        return (Some(file), None);
+        return (Some(file), None, None);
     }
-    let output = Command::new("lazymsbuild").args(["--json", "path", "-C"]).arg(&repo.source).output();
+    let lazymsbuild = std::env::var_os("MIXENC_LAZYMSBUILD").unwrap_or_else(|| "lazymsbuild".into());
+    let output = Command::new(lazymsbuild).args(["--json", "path", "-C"]).arg(&repo.source).output();
     if let Ok(output) = output
         && output.status.success()
         && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
         && let Some(file) = value["db_file"].as_str()
     {
-        return (Some(PathBuf::from(file)), value["profile"].as_str().map(str::to_string));
+        return (
+            Some(PathBuf::from(file)),
+            value["solution"].as_str().map(PathBuf::from),
+            value["profile"].as_str().map(str::to_string),
+        );
     }
     let file = repo.source.join("compile_commands.json");
-    (file.is_file().then_some(file), None)
+    (file.is_file().then_some(file), None, None)
+}
+
+fn solution_profile_dir(mirror: &Path, solution: &Path, profile: &str) -> PathBuf {
+    let hashed = paths::short_name(&solution.to_string_lossy());
+    let hash = hashed.rsplit_once('-').map(|(_, hash)| hash).unwrap_or(&hashed);
+    let name: String = solution
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(12)
+        .collect();
+    let solution_name = if name.is_empty() { hash.to_string() } else { format!("{name}-{hash}") };
+    mirror.join(STATE_DIR).join("db").join(solution_name).join(profile.replace('|', "_"))
+}
+
+pub fn clangd_text(original: Option<&str>, profile_db_dir: Option<&Path>) -> Option<String> {
+    let Some(dir) = profile_db_dir else { return original.map(str::to_string) };
+    let mut text = original.unwrap_or_default().to_string();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(
+        "# >>> mixenc: the configuration lazymsbuild has active (generated; do not edit)\n---\nCompileFlags:\n  CompilationDatabase: ",
+    );
+    text.push_str(&paths::forward(&paths::display(dir)));
+    text.push_str("\n# <<< mixenc\n");
+    Some(text)
+}
+
+fn write_if_changed(tmp: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
+    if std::fs::read(target).ok().as_deref() == Some(bytes) {
+        return Ok(());
+    }
+    fsx::write_replace(tmp, target, bytes, false).with_context(|| format!("writing {}", paths::display(target)))
+}
+
+fn write_clangd(repo: &RepoPaths, profile_db_dir: Option<&Path>, problems: &mut Vec<String>) -> Result<()> {
+    let source = repo.source.join(".clangd");
+    let original = match std::fs::read_to_string(&source) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            problems.push(format!("reading {} as UTF-8: {err}", paths::display(&source)));
+            None
+        }
+    };
+    let target = repo.mirror.join(".clangd");
+    match clangd_text(original.as_deref(), profile_db_dir) {
+        Some(text) => write_if_changed(&repo.mirror.join(STATE_DIR).join("tmp"), &target, text.as_bytes()),
+        None => fsx::remove(&target).with_context(|| format!("removing {}", paths::display(&target))),
+    }
 }
 
 pub fn sync_repo(ws: &Workspace, repo: &RepoPaths) -> Result<RepoSync> {
@@ -114,7 +176,8 @@ pub fn sync_repo(ws: &Workspace, repo: &RepoPaths) -> Result<RepoSync> {
         ..RepoState::default()
     };
 
-    let (db_file, profile) = locate_db(repo);
+    let (db_file, solution, profile) = locate_db(repo);
+    state.profile = profile.clone();
     let entries = match &db_file {
         Some(file) if file.is_file() => match db::read(file) {
             Ok(entries) => entries,
@@ -206,10 +269,18 @@ pub fn sync_repo(ws: &Workspace, repo: &RepoPaths) -> Result<RepoSync> {
         state.db_problems.extend(problems);
         let violations = db::check(&mirror_entries, &mapper);
         let mirror_db = repo.mirror.join("compile_commands.json");
+        let profile_dir = profile
+            .as_deref()
+            .zip(solution.as_deref())
+            .map(|(profile, solution)| solution_profile_dir(&repo.mirror, solution, profile));
         let written = if violations.is_empty() {
             let text = serde_json::to_string_pretty(&mirror_entries)? + "\n";
-            fsx::write_replace(&repo.mirror.join(STATE_DIR).join("tmp"), &mirror_db, text.as_bytes(), false)
-                .with_context(|| format!("writing {}", paths::display(&mirror_db)))?;
+            let tmp = repo.mirror.join(STATE_DIR).join("tmp");
+            write_if_changed(&tmp, &mirror_db, text.as_bytes())?;
+            if let Some(dir) = &profile_dir {
+                write_if_changed(&tmp, &dir.join("compile_commands.json"), text.as_bytes())?;
+                state.profile_db_dir = Some(paths::display(dir));
+            }
             Some(paths::display(&mirror_db))
         } else {
             state.db_problems.extend(violations.into_iter().map(|v| format!("invariant 6: {v}")));
@@ -219,10 +290,11 @@ pub fn sync_repo(ws: &Workspace, repo: &RepoPaths) -> Result<RepoSync> {
             source: paths::display(file),
             source_mtime: std::fs::metadata(file).map(|m| fsx::mtime(&m)).unwrap_or_default(),
             mirror: written,
-            profile,
+            profile: profile.clone(),
             entries: entries.len(),
         });
     }
+    write_clangd(repo, state.profile_db_dir.as_deref().map(Path::new), &mut state.db_problems)?;
 
     let text = serde_json::to_string_pretty(&state)? + "\n";
     fsx::write_replace(
@@ -244,4 +316,31 @@ pub fn sync(ws: &Workspace, only: Option<&str>) -> Result<Vec<RepoSync>> {
         anyhow::bail!("no repository {} in {}", only.unwrap_or(""), paths::display(&ws.file()));
     }
     repos.iter().map(|r| sync_repo(ws, r).with_context(|| format!("syncing {}", r.name))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clangd_text;
+    use std::path::Path;
+
+    #[test]
+    fn clangd_with_original_and_profile() {
+        let text =
+            clangd_text(Some("# original\n"), Some(Path::new(r"C:\mirror\.mixenc\db\S-1234\Debug_x64"))).unwrap();
+        assert_eq!(
+            text,
+            "# original\n# >>> mixenc: the configuration lazymsbuild has active (generated; do not edit)\n---\nCompileFlags:\n  CompilationDatabase: C:/mirror/.mixenc/db/S-1234/Debug_x64\n# <<< mixenc\n"
+        );
+    }
+
+    #[test]
+    fn clangd_without_original_but_with_profile() {
+        assert!(clangd_text(None, Some(Path::new(r"C:\db"))).unwrap().starts_with("# >>> mixenc:"));
+    }
+
+    #[test]
+    fn clangd_without_profile_is_the_original() {
+        assert_eq!(clangd_text(Some("# original\n"), None).as_deref(), Some("# original\n"));
+        assert_eq!(clangd_text(None, None), None);
+    }
 }

@@ -126,22 +126,35 @@ impl Client {
 
     /// The entry for these folders, with more arguments (`--mixenc-config <file>`).
     fn start_with(f: &Fixture, clangd: &Path, folders: &[&Path], extra: &[String]) -> Client {
+        Client::start_with_env(f, clangd, folders, extra, None)
+    }
+
+    fn start_with_env(
+        f: &Fixture,
+        clangd: &Path,
+        folders: &[&Path],
+        extra: &[String],
+        lazymsbuild: Option<&Path>,
+    ) -> Client {
         let folder = folders[0];
         let log = fs::File::create(f.ws.join(format!(
             "entry-{}.log",
             SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
         )))
         .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mixenc"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mixenc"));
+        command
             .args(["clangd", "--background-index", "--log=verbose"])
             .args(extra)
             .env("MIXENC_CLANGD", clangd)
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+            .stderr(log);
+        if let Some(lazymsbuild) = lazymsbuild {
+            command.env("MIXENC_LAZYMSBUILD", lazymsbuild);
+        }
+        let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = channel();
@@ -226,6 +239,10 @@ impl Client {
         );
     }
 
+    fn symbols(&mut self, query: &str) -> Vec<Value> {
+        self.request("workspace/symbol", json!({"query": query})).as_array().cloned().unwrap_or_default()
+    }
+
     /// `textDocument/definition` until it answers (the index may still be building).
     fn definition(&mut self, doc: &str, line: usize, character: usize) -> Vec<Value> {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -293,6 +310,168 @@ fn in_original(location: &Value, name: &str) -> bool {
     let u = location["uri"].as_str().or(location["targetUri"].as_str()).unwrap();
     let decoded = mixenc::uri::to_path(u).unwrap().display().to_string().to_lowercase();
     decoded.ends_with(name) && !decoded.contains("\\mirror\\")
+}
+
+struct ProfileFixture {
+    f: Fixture,
+    lazymsbuild: PathBuf,
+    path_json: PathBuf,
+    debug_db: PathBuf,
+    release_db: PathBuf,
+}
+
+fn profile_fixture() -> ProfileFixture {
+    let f = fixture();
+    let base = f._tmp.path().to_path_buf();
+    let src = f.repo.join("src");
+    write(
+        &src.join("a.cpp"),
+        &sjis(
+            "#ifdef CFG_RELEASE\r\n// 能\r\nint only_release() { return 2; }\r\n#else\r\n// 能\r\nint only_debug() { return 1; }\r\n#endif\r\n",
+        ),
+    );
+    write(&src.join("b.cpp"), b"int another_function() { return 3; }\r\n");
+    write(&f.repo.join(".clangd"), b"# original settings\n");
+    assert!(Command::new("git").args(["add", ".clangd"]).current_dir(&f.repo).status().unwrap().success());
+    let db = |path: &Path, release: bool| {
+        let mut common = vec!["cl.exe".to_string(), "/c".to_string()];
+        if release {
+            common.push("/DCFG_RELEASE".to_string());
+        }
+        common.extend(["a.cpp".to_string()]);
+        let a = json!({
+            "directory": src.display().to_string(),
+            "file": src.join("a.cpp").display().to_string(),
+            "arguments": common,
+        });
+        let b = json!({
+            "directory": src.display().to_string(),
+            "file": src.join("b.cpp").display().to_string(),
+            "arguments": ["cl.exe", "/c", "b.cpp"],
+        });
+        write(path, serde_json::to_vec(&json!([a, b])).unwrap().as_slice());
+    };
+    let debug_db = base.join("databases/debug/compile_commands.json");
+    let release_db = base.join("databases/release/compile_commands.json");
+    db(&debug_db, false);
+    db(&release_db, true);
+    let path_json = base.join("lazy-path.json");
+    let lazymsbuild = base.join("lazymsbuild.cmd");
+    write(&lazymsbuild, format!("@type \"{}\"\r\n", path_json.display()).as_bytes());
+    write(&f.ws.join("mixenc.json"), br#"{"repos": [{"path": "repos/cloneA"}]}"#);
+    ProfileFixture { f, lazymsbuild, path_json, debug_db, release_db }
+}
+
+impl ProfileFixture {
+    fn activate(&self, profile: &str, db: &Path) {
+        let value = json!({
+            "format_version": 1,
+            "solution": self.f.repo.join("S.sln").display().to_string(),
+            "profile": profile,
+            "db_file": db.display().to_string(),
+        });
+        write(&self.path_json, serde_json::to_vec(&value).unwrap().as_slice());
+    }
+
+    fn profile_dir(&self) -> PathBuf {
+        let state_path = self.f.ws.join(r"mirror\cloneA\.mixenc\repo.json");
+        let state: Value = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
+        PathBuf::from(state["profile_db_dir"].as_str().unwrap())
+    }
+
+    fn start(&self, clangd: &Path, folders: &[&Path]) -> Client {
+        Client::start_with_env(&self.f, clangd, folders, &[], Some(&self.lazymsbuild))
+    }
+}
+
+fn expect_only_symbol(client: &mut Client, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let names: Vec<String> = client
+            .symbols("only_")
+            .into_iter()
+            .filter_map(|s| s["name"].as_str().map(str::to_string))
+            .filter(|n| n.starts_with("only_"))
+            .collect();
+        if names == [expected] {
+            return;
+        }
+        assert!(Instant::now() < deadline, "expected only {expected}, got {names:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn index_times(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let index = dir.join(".cache/clangd/index");
+    loop {
+        let found: Vec<(PathBuf, SystemTime)> = fs::read_dir(&index)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| (e.path(), e.metadata().unwrap().modified().unwrap()))
+            .filter(|(p, _)| p.extension().is_some_and(|e| e == "idx"))
+            .collect();
+        if !found.is_empty() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "clangd did not save an index in {}", index.display());
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn run_profile_switches(p: &ProfileFixture, clangd: &Path, extra_folder: bool) {
+    let outside = p.f.ws.parent().unwrap().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let folders: Vec<&Path> = if extra_folder { vec![&p.f.repo, &outside] } else { vec![&p.f.repo] };
+    let b = uri(&p.f.repo.join("src/b.cpp"));
+    let b_text = "int another_function() { return 3; }\r\n";
+
+    p.activate("Debug|x64", &p.debug_db);
+    let mut c = p.start(clangd, &folders);
+    c.open(&b, b_text);
+    c.diagnostics_of(&b);
+    expect_only_symbol(&mut c, "only_debug");
+    let debug_dir = p.profile_dir();
+    let debug_times = index_times(&debug_dir);
+    if extra_folder {
+        let clangd_settings = fs::read_to_string(p.f.ws.join(r"mirror\cloneA\.clangd")).unwrap();
+        assert!(clangd_settings.contains("# original settings"));
+        assert!(clangd_settings.contains(&mixenc::paths::forward(&debug_dir.display().to_string())));
+        assert!(clangd_settings.contains("# >>> mixenc:"));
+    }
+    c.stop();
+
+    p.activate("Release|x64", &p.release_db);
+    let mut c = p.start(clangd, &folders);
+    c.open(&b, b_text);
+    c.diagnostics_of(&b);
+    expect_only_symbol(&mut c, "only_release");
+    c.stop();
+
+    p.activate("Debug|x64", &p.debug_db);
+    let mut c = p.start(clangd, &folders);
+    c.open(&b, b_text);
+    c.diagnostics_of(&b);
+    expect_only_symbol(&mut c, "only_debug");
+    c.stop();
+    for (path, modified) in debug_times {
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+    }
+}
+
+#[test]
+fn lazymsbuild_profiles_keep_separate_compile_command_indexes() {
+    let Some(clangd) = find_clangd() else { return };
+    let p = profile_fixture();
+    run_profile_switches(&p, &clangd, false);
+}
+
+#[test]
+fn lazymsbuild_profiles_are_selected_by_clangd_settings() {
+    let Some(clangd) = find_clangd() else { return };
+    let p = profile_fixture();
+    run_profile_switches(&p, &clangd, true);
 }
 
 #[test]

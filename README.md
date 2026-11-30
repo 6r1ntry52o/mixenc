@@ -108,6 +108,10 @@ client:
   settings file it passes everything through to clangd.
 - Before a file is opened or saved, it mirrors that file. It watches the repositories and the
   database, and syncs after a change has settled (a checkout, another tool).
+- When lazymsbuild reports a solution and configuration, each one gets a mirror database and clangd
+  index of its own. Restart clangd after changing configuration; the entry notices the switch and
+  asks you to restart it. `MIXENC_LAZYMSBUILD` selects the lazymsbuild executable (including a test
+  `.cmd`) instead of `lazymsbuild`.
 - A client that reads CP932 files as UTF-8 (agents' LSP clients do) sends the 0x5C trap along:
   such a text is replaced with the mirror's, and from then on that client's columns are moved
   between its reading and the mirror's, both ways (the lines are the same).

@@ -37,13 +37,14 @@ pub struct Outcome {
     pub not_mirrored: Vec<(String, Problem)>,
 }
 
-/// Names at the root of a mirror that are not mirrored files: mixenc's state, the mirror database
-/// and clangd's index. Originals with these names are left out.
+/// Names at the root of a mirror that are not mirrored files: mixenc's state, the mirror database,
+/// its clangd settings and clangd's index. Originals with these names are left out.
 pub fn is_reserved(rel: &str) -> bool {
     let first = rel.split('/').next().unwrap_or_default();
     first.eq_ignore_ascii_case(STATE_DIR)
         || first.eq_ignore_ascii_case(".cache")
         || rel.eq_ignore_ascii_case("compile_commands.json")
+        || rel.eq_ignore_ascii_case(".clangd")
 }
 
 /// How a file is read: as the override says, else as judged when the judgement decides it.

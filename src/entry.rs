@@ -277,6 +277,8 @@ struct State {
     initialized: bool,
     told_broken: bool,
     told_unknown_text: bool,
+    initial_profiles: HashMap<String, Option<String>>,
+    notified_profile_switches: std::collections::HashSet<String>,
 }
 
 impl State {
@@ -344,9 +346,11 @@ impl Session {
         let mut notices = problems;
         let mut mappings: Vec<String> = Vec::new();
         let mut roots: Vec<Root> = Vec::new();
+        let mut initial_profiles = HashMap::new();
         for (i, repo) in &repos {
             match sync::sync_repo(&workspaces[*i], repo) {
                 Ok(result) => {
+                    initial_profiles.insert(paths::key(&repo.source.to_string_lossy()), result.state.profile.clone());
                     detail(&sync_summary(&result));
                     notices.extend(problems_of(&result));
                     roots.extend(result.state.roots());
@@ -359,6 +363,7 @@ impl Session {
                         repo.name
                     ));
                     if let Some(state) = sync::RepoState::load(&repo.mirror) {
+                        initial_profiles.insert(paths::key(&repo.source.to_string_lossy()), state.profile.clone());
                         roots.extend(state.roots());
                         mappings.extend(state.path_mappings.split(',').map(str::to_string));
                     }
@@ -384,7 +389,10 @@ impl Session {
             }
             let source = repo.source.to_string_lossy();
             if !folders.is_empty() && folders.iter().all(|f| paths::is_under(&f.to_string_lossy(), &source)) {
-                clangd_args.push(format!("--compile-commands-dir={}", paths::display(&repo.mirror)));
+                let dir = sync::RepoState::load(&repo.mirror)
+                    .and_then(|s| s.profile_db_dir)
+                    .unwrap_or_else(|| paths::display(&repo.mirror));
+                clangd_args.push(format!("--compile-commands-dir={dir}"));
             } else {
                 detail(&format!("no --compile-commands-dir: the client's folders reach outside {}", repo.name));
             }
@@ -412,7 +420,7 @@ impl Session {
             workspaces,
             repos,
             roots,
-            state: Mutex::new(State { notices, ..State::default() }),
+            state: Mutex::new(State { notices, initial_profiles, ..State::default() }),
             to_client: Mutex::new(io::stdout()),
             to_server: Mutex::new(Some(to_server)),
             child: Mutex::new(child),
@@ -886,8 +894,19 @@ impl Session {
                 match sync::sync_repo(&self.workspaces[*i], repo) {
                     Ok(result) => {
                         detail(&format!("after a change: {}", sync_summary(&result)));
-                        let notices = problems_of(&result);
-                        self.state.lock().unwrap().notices.extend(notices);
+                        let mut state = self.state.lock().unwrap();
+                        let key = paths::key(&repo.source.to_string_lossy());
+                        let switched =
+                            state.initial_profiles.get(&key).is_some_and(|initial| initial != &result.state.profile)
+                                && state.notified_profile_switches.insert(key);
+                        if switched {
+                            let profile = result.state.profile.as_deref().unwrap_or("(none)");
+                            state.notices.push(format!(
+                                "lazymsbuild switched {} to {profile}: restart the language server (clangd) to analyze with it",
+                                repo.name
+                            ));
+                        }
+                        state.notices.extend(problems_of(&result));
                     }
                     Err(err) => log(&format!("syncing {}: {err:#}", repo.name)),
                 }
