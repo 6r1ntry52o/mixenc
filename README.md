@@ -103,9 +103,9 @@ client:
 - It serves the settings files given with `--mixenc-config <file>` (repeat it: an editor starts
   one clangd for all the folders of a window), else the one of each folder the client opens (a
   settings file there or above, or a registered one), syncs, and starts clangd with
-  `--compile-commands-dir` (one repository) and `--path-mappings`. Settings files whose mirrors
-  overlap are left out, and it says so. Without a settings file it passes everything through to
-  clangd.
+  `--compile-commands-dir` (one repository, and every client folder is inside it) and
+  `--path-mappings`. Settings files whose mirrors overlap are left out, and it says so. Without a
+  settings file it passes everything through to clangd.
 - Before a file is opened or saved, it mirrors that file. It watches the repositories and the
   database, and syncs after a change has settled (a checkout, another tool).
 - A client that reads CP932 files as UTF-8 (agents' LSP clients do) sends the 0x5C trap along:

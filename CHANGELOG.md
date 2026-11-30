@@ -84,6 +84,9 @@ others to read (`mixenc.json`, `repo.json`, the doctor's `--json` report) carry 
 
 ### Fixed
 
+- The entry could give another C++ repository in the same window or agent the database of the
+  repository it was serving, so clangd could not find includes. It now uses a repository's mirror
+  database only when every client folder is inside that repository.
 - A mirror remembers its original: a settings file that names another original's mirror no longer
   turns it into its own (the sync removed the other's files), not even with `--rebuild`; a mirror
   never removes another mirror inside it.

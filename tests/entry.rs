@@ -510,3 +510,63 @@ fn one_entry_serves_the_settings_files_of_a_window() {
     assert_eq!(status.lines().count(), 2, "{status}");
     assert!(status.lines().all(|l| l.ends_with(".mixenc.json")), "{status}");
 }
+
+/// A repository no settings file holds (UTF-8, its own database at its root, as lazymsbuild
+/// publishes it): its header is found only through the database's `/I`.
+fn plain_repository(path: &Path) -> (PathBuf, String) {
+    let inc = path.join("inc");
+    let src = path.join("src");
+    write(&inc.join("c_only.h"), b"#pragma once\nint c_only(int);\n");
+    let text = "#include \"c_only.h\"\nint use_c() { return c_only(3); }\n".to_string();
+    write(&src.join("use_c.cpp"), text.as_bytes());
+    let db = json!([{
+        "directory": src.display().to_string(),
+        "file": src.join("use_c.cpp").display().to_string(),
+        "arguments": ["cl.exe", "/c", format!("/I{}", inc.display()), "use_c.cpp"],
+    }]);
+    write(&path.join("compile_commands.json"), db.to_string().as_bytes());
+    (src.join("use_c.cpp"), text)
+}
+
+/// A window with a C++ repository no settings file holds, next to one that has one: clangd keeps
+/// reading that repository with its own database (the entry gives clangd no database for it).
+#[test]
+fn a_repository_without_settings_keeps_its_database_in_the_window() {
+    let Some(clangd) = find_clangd() else { return };
+    let f = fixture();
+    let repo_c = f.ws.parent().unwrap().join("src").join("cloneC");
+    let (file, text) = plain_repository(&repo_c);
+    let config = vec!["--mixenc-config".to_string(), f.ws.join("mixenc.json").display().to_string()];
+    let mut c = Client::start_with(&f, &clangd, &[&f.repo, &repo_c], &config);
+
+    let u = uri(&file);
+    c.open(&u, &text);
+    assert_eq!(c.diagnostics_of(&u), Vec::<String>::new(), "cloneC is read with its own database");
+    let found = c.definition(&u, 1, column(&text, 1, "c_only"));
+    assert!(found.iter().any(|l| in_original(l, "c_only.h")), "{found:?}");
+
+    // cloneA still goes through its mirror.
+    let a = uri(&f.repo.join("src/a.cpp"));
+    let text_a = A.replace('\n', "\r\n");
+    c.open(&a, &text_a);
+    assert_eq!(c.diagnostics_of(&a), Vec::<String>::new());
+    c.stop();
+}
+
+/// An agent started in another repository (Copilot CLI's LSP: its folder only, no settings file
+/// given) that finds the settings file of a neighbour above it: that repository keeps its database.
+#[test]
+fn an_agent_in_another_repository_keeps_its_database() {
+    let Some(clangd) = find_clangd() else { return };
+    let f = fixture();
+    let repo_c = f.ws.join("repos").join("cloneC");
+    let (file, text) = plain_repository(&repo_c);
+    let mut c = Client::start_at(&f, &clangd, &repo_c);
+
+    let u = uri(&file);
+    c.open(&u, &text);
+    assert_eq!(c.diagnostics_of(&u), Vec::<String>::new(), "cloneC is read with its own database");
+    let found = c.definition(&u, 1, column(&text, 1, "c_only"));
+    assert!(found.iter().any(|l| in_original(l, "c_only.h")), "{found:?}");
+    c.stop();
+}

@@ -3,8 +3,8 @@
 //! - At the start (the client's `initialize`): takes the settings files given with
 //!   `--mixenc-config <file>` (one per workspace; an editor has one clangd for all its folders), else
 //!   finds the workspace of each of the client's folders; syncs the repositories, and starts clangd
-//!   on the mirrors (`--compile-commands-dir`, `--path-mappings`). Without a workspace it passes
-//!   everything through.
+//!   on the mirrors (`--path-mappings`; `--compile-commands-dir` too when the client's folders are
+//!   all inside one repository). Without a workspace it passes everything through.
 //! - On the way: before `didOpen` and `didSave`, mirrors that file.
 //! - A client that read a CP932 original as UTF-8 (agents' LSP clients do) sends a text with the
 //!   0x5C trap in it: such a text is replaced with the mirror's, and the columns of that client's
@@ -121,8 +121,8 @@ fn together(found: Vec<Workspace>) -> (Vec<Workspace>, Vec<String>) {
     (kept, refused)
 }
 
-/// The folders the client opened: `workspaceFolders`, `rootUri`, `rootPath`, then the current one.
-fn client_folders(initialize: &Value) -> Vec<PathBuf> {
+/// The folders named by the client: `workspaceFolders`, `rootUri`, `rootPath`.
+fn named_client_folders(initialize: &Value) -> Vec<PathBuf> {
     let params = &initialize["params"];
     let mut dirs = Vec::new();
     if let Some(folders) = params["workspaceFolders"].as_array() {
@@ -130,6 +130,12 @@ fn client_folders(initialize: &Value) -> Vec<PathBuf> {
     }
     dirs.extend(params["rootUri"].as_str().and_then(uri::to_path));
     dirs.extend(params["rootPath"].as_str().map(PathBuf::from));
+    dirs
+}
+
+/// The folders the client opened: the named ones, then the current one.
+fn client_folders(initialize: &Value) -> Vec<PathBuf> {
+    let mut dirs = named_client_folders(initialize);
     dirs.extend(std::env::current_dir().ok());
     dirs
 }
@@ -369,8 +375,19 @@ impl Session {
 
         let mut clangd_args: Vec<String> =
             args.iter().filter(|a| !OWN_OPTIONS.iter().any(|o| a.starts_with(o))).cloned().collect();
+        // One database for every file only when the client works inside that one repository: the
+        // files of another repository in its folders keep the database clangd finds for them.
         if let [(_, repo)] = repos.as_slice() {
-            clangd_args.push(format!("--compile-commands-dir={}", paths::display(&repo.mirror)));
+            let mut folders = named_client_folders(initialize);
+            if folders.is_empty() {
+                folders.extend(std::env::current_dir().ok());
+            }
+            let source = repo.source.to_string_lossy();
+            if !folders.is_empty() && folders.iter().all(|f| paths::is_under(&f.to_string_lossy(), &source)) {
+                clangd_args.push(format!("--compile-commands-dir={}", paths::display(&repo.mirror)));
+            } else {
+                detail(&format!("no --compile-commands-dir: the client's folders reach outside {}", repo.name));
+            }
         }
         if !mappings.is_empty() {
             clangd_args.push(format!("--path-mappings={}", mappings.join(",")));
