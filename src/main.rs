@@ -489,8 +489,10 @@ fn run(cli: &Cli) -> Result<u8> {
             let ws = workspace(cli, &dir)?;
             let mut files = Vec::new();
             let mut roots = Vec::new();
+            let mut mirrors = Vec::new();
             for at in mixenc::locate::roots(&ws) {
                 roots.push(paths::display(&at.root.source));
+                mirrors.push(json!([paths::display(&at.root.source), paths::display(&at.root.mirror)]));
                 let index = mixenc::index::Index::load(&at.root.mirror, &at.root.source);
                 for (rel, s) in index.files {
                     let read = s.read_as.unwrap_or(s.judged);
@@ -519,7 +521,10 @@ fn run(cli: &Cli) -> Result<u8> {
                 }
             }
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&json!({ "files": files, "roots": roots }))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "files": files, "roots": roots, "mirrors": mirrors }))?
+                );
             } else {
                 for f in &files {
                     let read_as = f["read_as"]
