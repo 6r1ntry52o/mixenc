@@ -38,7 +38,7 @@ fn the_code_workspace_points_clangd_at_the_entry() {
 #[test]
 fn files_overrides_and_readings() {
     let s = Sample::new();
-    // EUC-JP that reads as CP932 too: it waits for a person.
+    // EUC-JP that reads as CP932 too: mirrored by an estimate until a person decides.
     common::write(&s.repo.join("docs/x.txt"), &encoding_rs::EUC_JP.encode("アイウ\n").0);
     let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&s.repo).status().unwrap();
     assert!(git(&["add", "-A"]).success());
@@ -57,9 +57,10 @@ fn files_overrides_and_readings() {
     assert_eq!(by_name(&files, "engine.cpp")["judged"], "cp932");
     assert_eq!(by_name(&files, "main.cpp"), Value::Null, "UTF-8 files are not listed");
     let x = by_name(&files, "x.txt");
+    // Katakana only: neither reading tells, and no other file of its folder does: CP932, as MSVC reads it.
     assert_eq!(
-        (x["judged"].as_str(), x["mirrored"].as_bool(), x["problem"]["kind"].as_str()),
-        (Some("ambiguous-cp932-euc-jp"), Some(false), Some("undecided"))
+        (x["judged"].as_str(), x["mirrored"].as_bool(), x["problem"].is_null(), x["guess"].as_str()),
+        (Some("ambiguous-cp932-euc-jp"), Some(true), true, Some("cp932"))
     );
 
     // The two readings, side by side in the extension.

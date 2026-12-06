@@ -980,11 +980,13 @@ fn sync_summary(result: &sync::RepoSync) -> String {
 fn problems_of(result: &sync::RepoSync) -> Vec<String> {
     let mut undecided = 0;
     let mut failed = 0;
+    let mut estimated = 0;
     for outcome in std::iter::once(&result.repo).chain(result.external.iter().map(|(_, o)| o)) {
+        estimated += outcome.estimated;
         for (_, problem) in &outcome.not_mirrored {
             match problem {
                 Problem::Undecided => undecided += 1,
-                Problem::Skipped => {}
+                Problem::Skipped | Problem::Binary => {}
                 _ => failed += 1,
             }
         }
@@ -1000,6 +1002,12 @@ fn problems_of(result: &sync::RepoSync) -> Vec<String> {
     if undecided > 0 {
         out.push(format!(
             "mixenc ({}): {undecided} files wait for an encoding to be decided (or are binary). `mixenc doctor` lists them.",
+            result.name
+        ));
+    }
+    if estimated > 0 {
+        out.push(format!(
+            "mixenc ({}): {estimated} files read both as CP932 and as EUC-JP; the mirror estimates which. `mixenc doctor` lists them; record the right one in \"overrides\".",
             result.name
         ));
     }

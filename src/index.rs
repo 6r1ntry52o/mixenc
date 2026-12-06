@@ -39,6 +39,10 @@ pub struct FileState {
     /// the end of the line). The mirror reads them right.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub traps: u32,
+    /// For a file judged ambiguous between CP932 and EUC-JP and read as judged: the reading the
+    /// mirror was made with, estimated from its text or its folder (a person's override replaces it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guess: Option<Encoding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<MirrorState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +66,11 @@ pub enum Problem {
     Skipped,
     /// The converted text broke invariant 3 or 4; the detail says how.
     Violation(String),
+    /// The override table's reading does not read every byte of the file; the detail says which
+    /// readings do. Not mirrored, so that the mirror never holds what the file does not say (`�\`).
+    OverrideMismatch(String),
+    /// NUL bytes that are not UTF-16: nothing for clangd to read, and not a gap.
+    Binary,
     /// The original could not be read (in use, access denied, ...); tried again at the next sync.
     Unreadable(String),
     /// The mirror could not be written; tried again at the next sync.

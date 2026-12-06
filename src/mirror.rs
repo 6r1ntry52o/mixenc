@@ -35,6 +35,8 @@ pub struct Outcome {
     /// Mirror files changed or removed by hand while their original stayed the same, written again.
     pub repaired: usize,
     pub not_mirrored: Vec<(String, Problem)>,
+    /// Files mirrored by an estimate (ambiguous between CP932 and EUC-JP, no override).
+    pub estimated: usize,
 }
 
 /// Names at the root of a mirror that are not mirrored files: mixenc's state, the mirror database,
@@ -112,6 +114,7 @@ pub fn sync(root: &Root, files: Vec<String>, read_as: &(dyn Fn(&Path) -> Option<
 
     let steps: Vec<(&String, Step)> =
         files.par_iter().map(|rel| (rel, step(root, rel, index.files.get(rel), current, read_as, &tmp))).collect();
+    let mut deferred = Vec::new();
     for (rel, step) in steps {
         match step {
             Step::Unchanged => {}
@@ -126,11 +129,28 @@ pub fn sync(root: &Root, files: Vec<String>, read_as: &(dyn Fn(&Path) -> Option<
                 }
                 index.files.insert(rel.clone(), *state);
             }
+            Step::Deferred(state, bytes) => deferred.push((rel, state, bytes)),
+        }
+    }
+    for (rel, mut state, bytes) in deferred {
+        let guess = folder_guess(&index, rel);
+        state.guess = Some(guess);
+        let prev = index.files.get(rel).cloned();
+        if let Step::State(state, kind) = write_mirror(root, rel, *state, &bytes, guess, prev.as_ref(), &tmp) {
+            match kind {
+                Kind::Written => outcome.written += 1,
+                Kind::Repaired => outcome.repaired += 1,
+                Kind::Same => {}
+            }
+            index.files.insert(rel.clone(), *state);
         }
     }
     for (rel, state) in &index.files {
         if let Some(problem) = &state.problem {
             outcome.not_mirrored.push((rel.clone(), problem.clone()));
+        }
+        if state.guess.is_some() && state.mirror.is_some() {
+            outcome.estimated += 1;
         }
     }
 
@@ -170,7 +190,19 @@ pub fn sync_files(
                     changed = true;
                 }
             }
-            Step::State(state, kind) => {
+            step @ (Step::State(..) | Step::Deferred(..)) => {
+                let (state, kind) = match step {
+                    Step::Deferred(mut state, bytes) => {
+                        let guess = folder_guess(&index, rel);
+                        state.guess = Some(guess);
+                        match write_mirror(root, rel, *state, &bytes, guess, index.files.get(rel), &tmp) {
+                            Step::State(state, kind) => (state, kind),
+                            _ => continue,
+                        }
+                    }
+                    Step::State(state, kind) => (state, kind),
+                    _ => continue,
+                };
                 match kind {
                     Kind::Written => outcome.written += 1,
                     Kind::Repaired => outcome.repaired += 1,
@@ -200,6 +232,9 @@ enum Step {
     /// The original is not a file any more.
     Gone,
     State(Box<FileState>, Kind),
+    /// Ambiguous between CP932 and EUC-JP, and its text does not tell: its folder decides once
+    /// the other files are judged.
+    Deferred(Box<FileState>, Vec<u8>),
 }
 
 enum Kind {
@@ -223,7 +258,7 @@ fn step(
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Step::Gone,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Step::Gone,
-        Err(err) => return unreadable(prev, &target, err),
+        Err(err) => return unreadable(prev, &source, &target, err),
     };
     let (size, mtime) = (meta.len(), fsx::mtime(&meta));
     let override_ = read_as(&source);
@@ -239,9 +274,9 @@ fn step(
         return Step::Unchanged;
     }
 
-    let bytes = match fs::read(&source) {
+    let bytes = match read_held(&source) {
         Ok(bytes) => bytes,
-        Err(err) => return unreadable(prev, &target, err),
+        Err(err) => return unreadable(prev, &source, &target, err),
     };
     let sha256 = fsx::sha256(&bytes);
     let same_original = prev.is_some_and(|p| p.sha256 == sha256);
@@ -256,22 +291,67 @@ fn step(
         judged,
         read_as: wanted_read_as(judged, override_),
         traps: 0,
+        guess: None,
         mirror: None,
         problem: None,
     };
     let Some(encoding) = state.read_as else {
-        state.problem = Some(if override_ == Some(ReadAs::Skip) { Problem::Skipped } else { Problem::Undecided });
+        state.problem = Some(match override_ {
+            Some(ReadAs::Skip) => Problem::Skipped,
+            _ if judged == Encoding::Binary => Problem::Binary,
+            _ => Problem::Undecided,
+        });
         return no_mirror(state, &target);
     };
-    let Some(mirror) = convert::to_utf8(&bytes, encoding) else {
+    // A person's reading that does not take every byte is not used: the mirror would hold what the
+    // file does not say (`�\`, the 0x5C trap back at a line's end).
+    if let Some(ReadAs::Encoding(reading)) = override_
+        && !convert::fits(&bytes, reading)
+    {
+        let fit: Vec<&str> = convert::fitting(&bytes).into_iter().map(Encoding::name).collect();
+        state.read_as = None;
+        state.problem = Some(Problem::OverrideMismatch(if fit.is_empty() {
+            format!("{} does not read every byte, and no other reading does", reading.name())
+        } else {
+            format!("{} does not read every byte; it reads as {}", reading.name(), fit.join(", "))
+        }));
+        return no_mirror(state, &target);
+    }
+    let encoding = if encoding == Encoding::AmbiguousCp932EucJp {
+        match judge::estimate_cp932_eucjp(&bytes) {
+            Some(guess) => {
+                state.guess = Some(guess);
+                guess
+            }
+            None => return Step::Deferred(Box::new(state), bytes),
+        }
+    } else {
+        encoding
+    };
+    write_mirror(root, rel, state, &bytes, encoding, prev, tmp)
+}
+
+/// Converts `bytes` read as `encoding`, checks the result and writes the mirror of `rel`.
+fn write_mirror(
+    root: &Root,
+    rel: &str,
+    mut state: FileState,
+    bytes: &[u8],
+    encoding: Encoding,
+    prev: Option<&FileState>,
+    tmp: &Path,
+) -> Step {
+    let target = paths::join_rel(&root.mirror, rel);
+    let same_original = prev.is_some_and(|p| p.sha256 == state.sha256);
+    let Some(mirror) = convert::to_utf8(bytes, encoding) else {
         state.problem = Some(Problem::Undecided);
         return no_mirror(state, &target);
     };
-    if let Err(violation) = convert::check(&bytes, encoding, &mirror) {
+    if let Err(violation) = convert::check(bytes, encoding, &mirror) {
         state.problem = Some(Problem::Violation(violation.to_string()));
         return no_mirror(state, &target);
     }
-    state.traps = convert::traps(&bytes, encoding);
+    state.traps = convert::traps(bytes, encoding);
     let mirror_sha256 = fsx::sha256(&mirror);
 
     let prev_mirror = prev.and_then(|p| p.mirror.as_ref());
@@ -290,9 +370,77 @@ fn step(
             Step::State(Box::new(state), if repaired { Kind::Repaired } else { Kind::Written })
         }
         Err(err) => {
-            state.problem = Some(Problem::WriteFailed(err.to_string()));
+            state.problem = Some(Problem::WriteFailed(describe(&target, &err)));
             no_mirror(state, &target)
         }
+    }
+}
+
+/// The reading of a deferred file: what most files of its folder with a known CP932 or EUC-JP
+/// reading are (by judgement or a person's override), else of the folder above, up to the root;
+/// CP932 when none tells (MSVC reads a file without a BOM so on Japanese Windows).
+fn folder_guess(index: &Index, rel: &str) -> Encoding {
+    let parent = |path: &str| path.rsplit_once('/').map(|(dir, _)| dir.to_string());
+    let mut dir = parent(rel);
+    loop {
+        let (mut cp932, mut euc) = (0usize, 0usize);
+        for (other, state) in &index.files {
+            if other == rel || parent(other) != dir {
+                continue;
+            }
+            match state.read_as {
+                Some(Encoding::Cp932) => cp932 += 1,
+                Some(Encoding::EucJp) => euc += 1,
+                _ => {}
+            }
+        }
+        if cp932 != euc {
+            return if euc > cp932 { Encoding::EucJp } else { Encoding::Cp932 };
+        }
+        match dir {
+            Some(d) => dir = parent(&d),
+            None => return Encoding::Cp932,
+        }
+    }
+}
+
+/// Reads a file, waiting a little and trying again while another program holds it (Visual
+/// Studio, a build, a virus scanner): about a second and a half in all.
+fn read_held(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut wait = 50;
+    loop {
+        match fs::read(path) {
+            Err(err) if is_held(&err) && wait <= 800 => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                wait *= 2;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Another program has the file open (sharing or lock violation), or it is briefly denied.
+fn is_held(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32 | 33 | 5))
+}
+
+/// Why a file could not be read or written, by kind, with the programs that hold it when it is in use.
+fn describe(path: &Path, err: &std::io::Error) -> String {
+    match err.raw_os_error() {
+        Some(32 | 33) => {
+            let holders: Vec<String> =
+                crate::win::holders(path).into_iter().map(|(name, pid)| format!("{name} ({pid})")).collect();
+            if holders.is_empty() {
+                format!("in use: {err}")
+            } else {
+                format!("in use by {}: {err}", holders.join(", "))
+            }
+        }
+        Some(5) => format!("access denied: {err}"),
+        Some(39 | 112) => format!("disk full: {err}"),
+        Some(206) => format!("path too long: {err}"),
+        Some(3) if path.as_os_str().len() >= 260 => format!("path too long: {err}"),
+        _ => err.to_string(),
     }
 }
 
@@ -313,7 +461,7 @@ fn no_mirror(state: FileState, target: &Path) -> Step {
     Step::State(Box::new(state), Kind::Same)
 }
 
-fn unreadable(prev: Option<&FileState>, target: &Path, err: std::io::Error) -> Step {
+fn unreadable(prev: Option<&FileState>, source: &Path, target: &Path, err: std::io::Error) -> Step {
     let state = FileState {
         size: 0,
         mtime: 0,
@@ -321,8 +469,9 @@ fn unreadable(prev: Option<&FileState>, target: &Path, err: std::io::Error) -> S
         judged: prev.map_or(Encoding::Binary, |p| p.judged),
         read_as: None,
         traps: 0,
+        guess: None,
         mirror: None,
-        problem: Some(Problem::Unreadable(err.to_string())),
+        problem: Some(Problem::Unreadable(describe(source, &err))),
     };
     no_mirror(state, target)
 }

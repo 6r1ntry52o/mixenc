@@ -324,9 +324,17 @@ fn check_root(d: &mut Doctor, root: &Root, is_repo: bool) -> usize {
             Some(Problem::Skipped) => skipped += 1,
             Some(Problem::Undecided) if state.judged == Encoding::Binary && !is_source(rel) => binary += 1,
             Some(Problem::Undecided) => undecided.push(format!("{} ({})", display(rel), state.judged)),
-            Some(p @ (Problem::Violation(why) | Problem::Unreadable(why) | Problem::WriteFailed(why))) => {
+            Some(Problem::Binary) if !is_source(rel) => binary += 1,
+            Some(Problem::Binary) => failed.push(format!("{} (binary: a C/C++ file with NUL bytes)", display(rel))),
+            Some(
+                p @ (Problem::Violation(why)
+                | Problem::OverrideMismatch(why)
+                | Problem::Unreadable(why)
+                | Problem::WriteFailed(why)),
+            ) => {
                 let kind = match p {
                     Problem::Violation(_) => "invariant 3/4",
+                    Problem::OverrideMismatch(_) => "override",
                     Problem::Unreadable(_) => "cannot read",
                     _ => "cannot write",
                 };
@@ -411,6 +419,10 @@ fn notice_text(encoding: Encoding) -> (&'static str, &'static str) {
         Encoding::AmbiguousUtf8Cp932 => (
             "files read both as UTF-8 and as CP932 (mirrored as UTF-8)",
             "if one is really CP932, add it to \"overrides\" with \"as\": \"cp932\"",
+        ),
+        Encoding::AmbiguousCp932EucJp => (
+            "files read both as CP932 and as EUC-JP (mirrored by an estimate: `mixenc files` shows the guess)",
+            "check each guess (`mixenc read FILE --as euc-jp` / `--as cp932`) and record it in \"overrides\"",
         ),
         Encoding::EucJp => ("files are EUC-JP", "MSVC reads them as CP932 unless the project says otherwise"),
         Encoding::Iso2022jp => ("files are ISO-2022-JP", "MSVC cannot read ISO-2022-JP"),

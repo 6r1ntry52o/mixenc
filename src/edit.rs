@@ -54,6 +54,12 @@ pub fn plan_replace(
 ) -> Result<Plan> {
     let judged = judge::judge(bytes);
     let read = match mirror::wanted_read_as(judged, read_as) {
+        // The mirror reads it by an estimate; writing needs a person's decision.
+        Some(Encoding::AmbiguousCp932EucJp) => {
+            bail!(
+                "the file reads both as CP932 and as EUC-JP (the mirror only estimates which); decide which in the settings file (overrides) first"
+            )
+        }
         Some(e) => e,
         None if read_as == Some(ReadAs::Skip) => {
             bail!("the settings file leaves this file out (\"skip\"); it is not edited here")

@@ -110,6 +110,51 @@ pub fn find_name(path: &Path) -> Option<OsString> {
     Some(OsString::from_wide(&data.cFileName[..len]))
 }
 
+/// The programs that hold `path` open, as the Restart Manager names them, with their process IDs.
+/// Empty when it cannot tell.
+pub fn holders(path: &Path) -> Vec<(String, u32)> {
+    use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+    use windows_sys::Win32::System::RestartManager::{
+        CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources, RmStartSession,
+    };
+    let mut session = 0u32;
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    // SAFETY: `session` and `key` are valid out-parameters; `key` has room for the key and its NUL.
+    if unsafe { RmStartSession(&mut session, 0, key.as_mut_ptr()) } != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let input = wide_path(path);
+    let files = [input.as_ptr()];
+    let mut out = Vec::new();
+    // SAFETY: `files` holds one NUL-terminated path that outlives the session; the lists of
+    // applications and services are empty.
+    let registered =
+        unsafe { RmRegisterResources(session, 1, files.as_ptr(), 0, std::ptr::null(), 0, std::ptr::null()) }
+            == ERROR_SUCCESS;
+    if registered {
+        let (mut needed, mut count, mut reasons) = (0u32, 0u32, 0u32);
+        // SAFETY: a null list with a count of 0 asks for the size.
+        let first = unsafe { RmGetList(session, &mut needed, &mut count, std::ptr::null_mut(), &mut reasons) };
+        if (first == ERROR_MORE_DATA || first == ERROR_SUCCESS) && needed > 0 {
+            // SAFETY: RM_PROCESS_INFO is plain data; zero is a valid value.
+            let mut infos: Vec<RM_PROCESS_INFO> = (0..needed).map(|_| unsafe { std::mem::zeroed() }).collect();
+            count = needed;
+            // SAFETY: `infos` has room for `count` entries.
+            let listed = unsafe { RmGetList(session, &mut needed, &mut count, infos.as_mut_ptr(), &mut reasons) };
+            if listed == ERROR_SUCCESS {
+                for info in infos.iter().take(count as usize) {
+                    let name = &info.strAppName;
+                    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                    out.push((String::from_utf16_lossy(&name[..len]), info.Process.dwProcessId));
+                }
+            }
+        }
+    }
+    // SAFETY: `session` came from RmStartSession.
+    unsafe { RmEndSession(session) };
+    out
+}
+
 /// The path NUL-terminated for a wide Windows call, with `\\?\` when it is long.
 fn wide_path(path: &Path) -> Vec<u16> {
     let s = path.as_os_str();

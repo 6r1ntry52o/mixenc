@@ -10,6 +10,14 @@ others to read (`mixenc.json`, `repo.json`, the doctor's `--json` report) carry 
 
 ### Added
 
+- Stage 7, what the mirror does about files it could not mirror: a file that reads both as CP932
+  and as EUC-JP is mirrored by an estimate from its text (EUC-JP prose, or half-width katakana
+  words in CP932), else by its folder (CP932 when nothing tells), and listed as estimated
+  (`guess` in `mixenc files`); an override whose reading does not take every byte is not used
+  (`override-mismatch`, with the readings that fit), so no `�\` reaches a mirror; a broken
+  ISO-2022-JP file is read line by line; a file another program holds is tried again in the same
+  sync and the holder is named (Windows' Restart Manager); a binary file is `binary`, not
+  undecided. Writing into an estimated file still needs a person's override.
 - Keep a mirror compilation database and clangd index for each lazymsbuild solution configuration.
 - Stage 1: the judgement (one encoding per file), the mirror (checked line by line before it is
   written), the mirror database (paths moved, response files written out, charset options taken

@@ -951,6 +951,8 @@ fn problem_text(problem: &crate::index::Problem) -> String {
         Problem::Undecided => "its encoding waits for a person's decision".into(),
         Problem::Skipped => "the settings file skips it".into(),
         Problem::Violation(d) => format!("its text broke an invariant: {d}"),
+        Problem::OverrideMismatch(d) => format!("the settings file's reading does not fit it: {d}"),
+        Problem::Binary => "it is binary".into(),
         Problem::Unreadable(d) => format!("unreadable: {d}"),
         Problem::WriteFailed(d) => format!("the mirror could not be written: {d}"),
     }

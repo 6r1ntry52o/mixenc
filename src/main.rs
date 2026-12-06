@@ -337,9 +337,11 @@ fn run(cli: &Cli) -> Result<u8> {
             let results = sync::sync(&ws, repo.as_deref())?;
             print_sync(&ws, &results, cli.json);
             let not_mirrored = results.iter().any(|r| {
-                std::iter::once(&r.repo)
-                    .chain(r.external.iter().map(|(_, o)| o))
-                    .any(|o| o.not_mirrored.iter().any(|(_, p)| !matches!(p, Problem::Skipped | Problem::Undecided)))
+                std::iter::once(&r.repo).chain(r.external.iter().map(|(_, o)| o)).any(|o| {
+                    o.not_mirrored
+                        .iter()
+                        .any(|(_, p)| !matches!(p, Problem::Skipped | Problem::Undecided | Problem::Binary))
+                })
             });
             Ok(u8::from(not_mirrored || results.iter().any(|r| !r.state.db_problems.is_empty())))
         }
@@ -508,6 +510,7 @@ fn run(cli: &Cli) -> Result<u8> {
                         "external": at.external,
                         "judged": s.judged.name(),
                         "read_as": s.read_as.map(|e| e.name()),
+                        "guess": s.guess.map(|e| e.name()),
                         "mirrored": s.mirror.is_some(),
                         "problem": problem,
                         "readonly": matches!(s.judged, judge::Encoding::Mixed | judge::Encoding::Broken) && s.mirror.is_some(),
@@ -545,7 +548,7 @@ fn run(cli: &Cli) -> Result<u8> {
                 (false, Some("skip")) => Some(config::ReadAs::Skip),
                 (false, Some(name)) => {
                     let e: judge::Encoding = name.parse().map_err(anyhow::Error::msg)?;
-                    if !e.is_decided() || e == judge::Encoding::Binary {
+                    if !e.is_reading() {
                         anyhow::bail!("{name} is a judgement, not an encoding to read a file as");
                     }
                     Some(config::ReadAs::Encoding(e))

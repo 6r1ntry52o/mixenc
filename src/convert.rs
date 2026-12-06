@@ -15,6 +15,9 @@ pub fn to_utf8(bytes: &[u8], encoding: Encoding) -> Option<Vec<u8>> {
         Encoding::Ascii | Encoding::Utf8 | Encoding::AmbiguousUtf8Cp932 => by_lines(bytes, Reader::Utf8),
         Encoding::Utf8Bom => by_lines(bytes.strip_prefix(text::UTF8_BOM).unwrap_or(bytes), Reader::Utf8),
         Encoding::Cp932 => by_lines(bytes, Reader::Cp932),
+        // A broken ISO-2022-JP file (a shift left open) is read line by line, so that the open
+        // shift does not take the next lines with it.
+        Encoding::Broken if judge::looks_iso2022jp(bytes) => by_lines(bytes, Reader::Iso2022jp),
         Encoding::Mixed | Encoding::Broken => {
             by_lines(bytes.strip_prefix(text::UTF8_BOM).unwrap_or(bytes), Reader::Utf8ElseCp932)
         }
@@ -38,6 +41,8 @@ enum Reader {
     Cp932,
     /// UTF-8 where the line reads so, else CP932.
     Utf8ElseCp932,
+    /// ISO-2022-JP, each line starting in ASCII.
+    Iso2022jp,
 }
 
 fn by_lines(bytes: &[u8], reader: Reader) -> String {
@@ -49,6 +54,7 @@ fn by_lines(bytes: &[u8], reader: Reader) -> String {
             (Reader::Cp932 | Reader::Utf8ElseCp932, _) => {
                 cp932::decode_line(line, &mut out);
             }
+            (Reader::Iso2022jp, _) => out.push_str(&encoding_rs::ISO_2022_JP.decode_without_bom_handling(line).0),
         }
         // The line break is ASCII.
         out.push_str(std::str::from_utf8(eol).unwrap_or_default());
@@ -63,6 +69,35 @@ fn utf16_lossy(bytes: &[u8], little_endian: bool) -> String {
         out.push(cp932::REPLACEMENT);
     }
     out
+}
+
+/// Whether reading `bytes` as `encoding` takes every byte as it is (no U+FFFD stands in for one).
+/// Mixed and broken are lossy by design: a person who names them accepts that.
+pub fn fits(bytes: &[u8], encoding: Encoding) -> bool {
+    let without_bom = bytes.strip_prefix(text::UTF8_BOM).unwrap_or(bytes);
+    match encoding {
+        Encoding::Ascii => bytes.is_ascii(),
+        Encoding::Utf8 | Encoding::AmbiguousUtf8Cp932 => std::str::from_utf8(bytes).is_ok(),
+        Encoding::Utf8Bom => std::str::from_utf8(without_bom).is_ok(),
+        Encoding::Cp932 => text::split_lines(bytes).iter().all(|(line, _)| cp932::check_line(line).ok),
+        Encoding::EucJp => encoding_rs::EUC_JP.decode_without_bom_handling_and_without_replacement(bytes).is_some(),
+        Encoding::Iso2022jp => {
+            encoding_rs::ISO_2022_JP.decode_without_bom_handling_and_without_replacement(bytes).is_some()
+        }
+        Encoding::Utf16le => judge::utf16(bytes.strip_prefix(b"\xFF\xFE").unwrap_or(bytes), true).is_some(),
+        Encoding::Utf16be => judge::utf16(bytes.strip_prefix(b"\xFE\xFF").unwrap_or(bytes), false).is_some(),
+        Encoding::Utf16leNobom => judge::utf16(bytes, true).is_some(),
+        Encoding::Utf16beNobom => judge::utf16(bytes, false).is_some(),
+        Encoding::Mixed | Encoding::Broken | Encoding::AmbiguousCp932EucJp | Encoding::Binary => true,
+    }
+}
+
+/// The readings that take every byte of `bytes`, to suggest when an override does not.
+pub fn fitting(bytes: &[u8]) -> Vec<Encoding> {
+    [Encoding::Utf8, Encoding::Cp932, Encoding::EucJp, Encoding::Iso2022jp, Encoding::Utf16le, Encoding::Utf16be]
+        .into_iter()
+        .filter(|&e| fits(bytes, e))
+        .collect()
 }
 
 /// The lines of `bytes`, read as `encoding`, that a UTF-8 reader would splice with the next one.
@@ -136,6 +171,7 @@ pub fn check(original: &[u8], encoding: Encoding, mirror: &[u8]) -> Result<(), V
     if original_lines.len() != mirror_lines.len() {
         return Err(Violation::LineCount { original: original_lines.len(), mirror: mirror_lines.len() });
     }
+    let iso = encoding == Encoding::Broken && judge::looks_iso2022jp(original);
     for (i, ((o, o_eol), (m, m_eol))) in original_lines.iter().zip(&mirror_lines).enumerate() {
         let line = i + 1;
         if o_eol != m_eol {
@@ -147,6 +183,7 @@ pub fn check(original: &[u8], encoding: Encoding, mirror: &[u8]) -> Result<(), V
             // ISO-2022-JP may shift into JIS X 0201 Roman, where 0x5C is a yen sign: the decoder
             // decides, so only the line count is checked.
             Encoding::Iso2022jp => text::ends_with_backslash(m),
+            Encoding::Broken if iso => text::ends_with_backslash(m),
             _ => text::ends_with_backslash(o),
         };
         if original_backslash != text::ends_with_backslash(m) {

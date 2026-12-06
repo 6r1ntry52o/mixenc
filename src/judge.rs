@@ -1,6 +1,7 @@
 //! The judgement: which encoding a file is in. Every file gets exactly one. When two readings are
-//! both possible, the judgement says so (`ambiguous-*`) instead of guessing, and the file is not
-//! mirrored until a person decides in the override table.
+//! both possible, the judgement says so (`ambiguous-*`): between UTF-8 and CP932 the file is
+//! mirrored as UTF-8; between CP932 and EUC-JP its reading is estimated from its text (or its
+//! folder) and listed as estimated until a person decides in the override table.
 //!
 //! The order:
 //! 1. a BOM (UTF-8, UTF-16LE, UTF-16BE);
@@ -47,7 +48,8 @@ pub enum Encoding {
     /// Every non-ASCII line reads both as UTF-8 and as CP932, with no character from U+0800 up in
     /// its UTF-8 reading. Mirrored as UTF-8.
     AmbiguousUtf8Cp932,
-    /// The file reads both as CP932 and as EUC-JP, and has no CP932 kana.
+    /// The file reads both as CP932 and as EUC-JP, and has no CP932 kana. Mirrored by an estimate
+    /// (`estimate_cp932_eucjp`, else the folder), and listed as estimated.
     AmbiguousCp932EucJp,
     /// NUL bytes that are not UTF-16.
     Binary,
@@ -92,8 +94,14 @@ impl Encoding {
         }
     }
 
-    /// Whether the file is mirrored on its judgement alone (the others wait for the override table).
+    /// Whether the file is mirrored on its judgement alone (a binary file is not mirrored; a file
+    /// ambiguous between CP932 and EUC-JP is, by an estimate).
     pub fn is_decided(self) -> bool {
+        self != Encoding::Binary
+    }
+
+    /// Whether a person may name it as the reading of a file (the others are judgements).
+    pub fn is_reading(self) -> bool {
         !matches!(self, Encoding::AmbiguousCp932EucJp | Encoding::Binary)
     }
 
@@ -109,6 +117,7 @@ impl Encoding {
                 | Encoding::Mixed
                 | Encoding::Broken
                 | Encoding::AmbiguousUtf8Cp932
+                | Encoding::AmbiguousCp932EucJp
         )
     }
 }
@@ -157,6 +166,63 @@ pub fn judge(bytes: &[u8]) -> Encoding {
 }
 
 /// Strictly decoded UTF-16 (no unpaired surrogates, an even length).
+/// The reading of a file judged ambiguous between CP932 and EUC-JP, from the characters each
+/// reading gives (解析基盤 回答 15). EUC-JP when its EUC-JP reading is Japanese prose: hiragana make
+/// up a fifth or more of the non-ASCII characters (a CP932 file read as EUC-JP gives kanji and
+/// symbols, as its bytes stay below the hiragana row only by chance). CP932 when the EUC-JP reading
+/// has no kana at all and the CP932 reading is nothing but half-width katakana words (old code's
+/// comments). `None` when neither holds: the folder decides.
+pub fn estimate_cp932_eucjp(bytes: &[u8]) -> Option<Encoding> {
+    let euc = encoding_rs::EUC_JP.decode_without_bom_handling_and_without_replacement(bytes)?;
+    let (mut hiragana, mut katakana, mut other) = (0usize, 0usize, 0usize);
+    for c in euc.chars().filter(|c| !c.is_ascii()) {
+        match c {
+            '\u{3041}'..='\u{309F}' => hiragana += 1,
+            '\u{30A0}'..='\u{30FF}' => katakana += 1,
+            _ => other += 1,
+        }
+    }
+    if hiragana > 0 && hiragana * 5 >= hiragana + katakana + other {
+        return Some(Encoding::EucJp);
+    }
+    if hiragana == 0 && katakana == 0 && half_width_words(bytes) {
+        return Some(Encoding::Cp932);
+    }
+    None
+}
+
+/// Whether every non-ASCII character of the CP932 reading is half-width katakana, in words of two
+/// or more.
+fn half_width_words(bytes: &[u8]) -> bool {
+    let mut words = 0;
+    for (line, _) in text::split_lines(bytes) {
+        let mut decoded = String::new();
+        if !cp932::decode_line(line, &mut decoded) {
+            return false;
+        }
+        let mut run = 0;
+        for c in decoded.chars().chain(std::iter::once(' ')) {
+            if ('\u{FF61}'..='\u{FF9F}').contains(&c) {
+                run += 1;
+                continue;
+            }
+            if !c.is_ascii() || run == 1 {
+                return false;
+            }
+            if run >= 2 {
+                words += 1;
+            }
+            run = 0;
+        }
+    }
+    words > 0
+}
+
+/// 7-bit text with ISO-2022-JP shifts (whether or not they read strictly).
+pub fn looks_iso2022jp(bytes: &[u8]) -> bool {
+    bytes.is_ascii() && has_iso2022jp_escape(bytes)
+}
+
 pub fn utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
     if !bytes.len().is_multiple_of(2) {
         return None;

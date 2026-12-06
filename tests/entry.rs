@@ -65,7 +65,7 @@ fn fixture() -> Fixture {
     write(&repo.join("src/a.cpp"), &sjis(&crlf(A)));
     write(&repo.join("src/b.cpp"), &sjis(&crlf("// ソ\nint only_b() { return 2; }\n")));
     write(&ext.join("ext_hidden.h"), &sjis(&crlf("#pragma once\n// 表\nint ext_hidden();\n")));
-    // EUC-JP that CP932 reads too: it waits for a person, and the entry says so.
+    // EUC-JP that CP932 reads too: mirrored by an estimate, and the entry says so.
     write(&repo.join("docs/euc_or_cp932.txt"), &encoding_rs::EUC_JP.encode("アイウ\n").0);
     let src = repo.join("src");
     let db: Vec<Value> = ["a.cpp", "b.cpp"]
@@ -590,7 +590,7 @@ fn it_says_what_waits_and_follows_changes_outside_the_editor() {
     let a = uri(&f.repo.join("src/a.cpp"));
     c.open(&a, &A.replace('\n', "\r\n"));
     c.diagnostics_of(&a);
-    assert!(c.shown.iter().any(|m| m.contains("wait for an encoding")), "{:?}", c.shown);
+    assert!(c.shown.iter().any(|m| m.contains("the mirror estimates which")), "{:?}", c.shown);
 
     // A change made outside the editor (a checkout, another tool) reaches the mirror.
     write(&f.repo.join("src/hyo.h"), &sjis("#pragma once\r\n// 表\r\nint hidden(int);\r\nint hidden2(int);\r\n"));

@@ -193,9 +193,9 @@ fn every_trap_is_mirrored_right() {
     assert!(f.mirror(&long).as_os_str().len() > 900);
     assert_eq!(f.read_mirror(&long), "// 表\r\nint in_long();\r\n");
 
-    // Not mirrored: the binary file and the file EUC-JP and CP932 both read.
+    // Not mirrored: the binary file. The file EUC-JP and CP932 both read is mirrored by an estimate.
     assert!(!f.mirror("assets/logo.bin").exists());
-    assert!(!f.mirror("docs/euc_or_cp932.txt").exists());
+    assert!(f.mirror("docs/euc_or_cp932.txt").exists());
     assert!(!f.mirror("compile_commands.json.orig").exists());
     // Mirrors are read-only.
     assert!(fs::metadata(f.mirror("src/traps.cpp")).unwrap().permissions().readonly());
@@ -223,14 +223,13 @@ fn every_trap_is_mirrored_right() {
     assert!(!db.to_lowercase().contains(&f.repo.display().to_string().to_lowercase().replace('\\', "\\\\")), "{db}");
     assert!(r.state.db_problems.is_empty(), "{:?}", r.state.db_problems);
 
-    // The doctor: the undecided file is broken, the unusual encodings are notices.
+    // The doctor: nothing waits for a person; the estimated file and the unusual encodings are notices.
     let report = doctor::run(&ws);
-    let undecided = items(&report, Severity::Broken, "judgement");
-    assert_eq!(undecided.len(), 1, "{report:#?}");
-    assert_eq!(undecided[0].paths, ["repos/cloneA/docs/euc_or_cp932.txt (ambiguous-cp932-euc-jp)"]);
+    assert!(items(&report, Severity::Broken, "judgement").is_empty(), "{report:#?}");
     let notices: Vec<String> =
         items(&report, Severity::Notice, "judgement").iter().map(|i| i.message.clone()).collect();
     for expected in [
+        "read both as CP932 and as EUC-JP",
         "mix UTF-8 and CP932",
         "read both as UTF-8 and as CP932",
         "EUC-JP",
@@ -321,15 +320,15 @@ fn the_command_line() {
     let out = run(&["sync"]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let out = run(&["--json", "doctor"]);
-    assert_eq!(out.status.code(), Some(1), "the undecided file is broken");
+    assert_eq!(out.status.code(), Some(0), "an estimated file is a notice, not broken");
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["format_version"], 1);
-    assert!(report["summary"]["broken"].as_u64().unwrap() >= 1);
+    assert!(report.to_string().contains("read both as CP932 and as EUC-JP"), "{report}");
     let out = run(&["judge", "repos/cloneA/src/traps.cpp", "repos/cloneA/src/bom.h"]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.starts_with("cp932\t") && text.contains("(3 lines a UTF-8 reader would splice)"), "{text}");
     assert!(text.contains("utf8-bom\t"), "{text}");
     let out = run(&["doctor"]);
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("Broken") && text.contains("fix:"), "{text}");
+    assert!(text.contains("CP932 and as EUC-JP") && text.contains("fix:"), "{text}");
 }
