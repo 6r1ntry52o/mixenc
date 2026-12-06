@@ -137,6 +137,19 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Write the mirror database of another lazymsbuild configuration (one the editor does not
+    /// read now) for an agent's clangd; what the editor reads stays as it is
+    ProfileDb {
+        /// That configuration's compile_commands.json
+        #[arg(long)]
+        db: PathBuf,
+        /// The solution (.sln or .slnx) of the configuration
+        #[arg(long)]
+        solution: PathBuf,
+        /// CONFIGURATION|PLATFORM
+        #[arg(long)]
+        profile: String,
+    },
     /// The front gate: replace text in a file of a repository (or write a new one) in the file's
     /// own encoding, keeping every other line's bytes (what the MCP tools edit and create do)
     Edit {
@@ -366,6 +379,31 @@ fn run(cli: &Cli) -> Result<u8> {
                 print!("{}", report.to_text(*limit));
             }
             Ok(u8::from(report.summary.broken > 0))
+        }
+        Command::ProfileDb { db, solution, profile } => {
+            let ws = workspace(cli, &dir)?;
+            let solution = if solution.is_absolute() { solution.clone() } else { dir.join(solution) };
+            let repo = ws
+                .repos()
+                .into_iter()
+                .filter(|r| {
+                    paths::key(&solution.to_string_lossy())
+                        .starts_with(&(paths::key(&r.source.to_string_lossy()) + "\\"))
+                })
+                .max_by_key(|r| r.source.as_os_str().len())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{} is in no repository of the settings file", paths::display(&solution))
+                })?;
+            let out = sync::sync_profile_db(&ws, &repo, db, &solution, profile)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{}\t{} entries{}", out.dir, out.entries, if out.written { "" } else { " (not written)" });
+                for problem in &out.problems {
+                    println!("  {problem}");
+                }
+            }
+            Ok(u8::from(!out.written))
         }
         Command::Clangd { args } => {
             let code = mixenc::entry::run(args.clone())?;

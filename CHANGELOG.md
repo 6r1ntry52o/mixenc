@@ -10,6 +10,9 @@ others to read (`mixenc.json`, `repo.json`, the doctor's `--json` report) carry 
 
 ### Added
 
+- `mixenc profile-db`: the mirror database of a lazymsbuild configuration the editor does not read now,
+  written beside the others for an agent's clangd (repoprobe's MCP server asks for it); the files only
+  that configuration names are mirrored too, nothing is removed, and what the editor reads stays.
 - Stage 7, what the mirror does about files it could not mirror: a file that reads both as CP932
   and as EUC-JP is mirrored by an estimate from its text (EUC-JP prose, or half-width katakana
   words in CP932), else by its folder (CP932 when nothing tells), and listed as estimated

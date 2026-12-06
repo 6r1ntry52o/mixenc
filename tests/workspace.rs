@@ -294,3 +294,54 @@ fn settings_in_a_vault_and_mirrors_outside_it() {
     assert_eq!(rebuild.status.code(), Some(2), "a rebuild does not take it either");
     assert_eq!(fs::read_to_string(base.join("mirror2/r2/a.cpp")).unwrap(), "// 表 r2\r\nint a;\r\n");
 }
+
+#[test]
+fn another_configurations_mirror_database_leaves_the_editors_as_it_is() {
+    let s = Sample::new();
+    ok(s.mixenc(&s.ws, &["sync"], None));
+    let editors = fs::read(s.mirror("compile_commands.json")).unwrap();
+    let state = fs::read(s.mirror(".mixenc/repo.json")).unwrap();
+    // Another configuration's database: the same sources with its own define.
+    let original: Vec<Value> =
+        serde_json::from_slice(&fs::read(s.repo.join("compile_commands.json")).unwrap()).unwrap();
+    let other: Vec<Value> = original
+        .iter()
+        .map(|e| {
+            let mut e = e.clone();
+            e["arguments"].as_array_mut().unwrap().insert(1, json!("/DRELEASE_ONLY"));
+            e
+        })
+        .collect();
+    let other_db = s.ws.join("other").join("compile_commands.json");
+    fs::create_dir_all(other_db.parent().unwrap()).unwrap();
+    fs::write(&other_db, serde_json::to_vec(&other).unwrap()).unwrap();
+    let solution = s.repo.join("Demo.sln");
+    let out = json_of(s.mixenc(
+        &s.ws,
+        &[
+            "--json",
+            "profile-db",
+            "--db",
+            &other_db.to_string_lossy(),
+            "--solution",
+            &solution.to_string_lossy(),
+            "--profile",
+            "Release|x64",
+        ],
+        None,
+    ));
+    assert_eq!(out["written"], true, "{out}");
+    let dir = std::path::PathBuf::from(out["dir"].as_str().unwrap());
+    assert!(dir.ends_with("Release_x64"), "{}", dir.display());
+    assert!(dir.starts_with(s.mirror(".mixenc").join("db")), "{}", dir.display());
+    let written: Vec<Value> = serde_json::from_slice(&fs::read(dir.join("compile_commands.json")).unwrap()).unwrap();
+    assert_eq!(written.len(), original.len());
+    let mirror_root = s.mirror("").to_string_lossy().to_lowercase();
+    for e in &written {
+        let file = e["file"].as_str().unwrap().to_lowercase();
+        assert!(file.starts_with(mirror_root.trim_end_matches('\\')), "{file} is not in the mirror");
+        assert!(e["arguments"].as_array().unwrap().iter().any(|a| a == "/DRELEASE_ONLY"), "{e}");
+    }
+    assert_eq!(fs::read(s.mirror("compile_commands.json")).unwrap(), editors, "the editor's database stays");
+    assert_eq!(fs::read(s.mirror(".mixenc/repo.json")).unwrap(), state, "repo.json stays");
+}

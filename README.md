@@ -311,6 +311,7 @@ answered from a symbol to its callers and callees with the originals' paths.
 | `mixenc init --repo <dir>... [--mirror <dir>]` | Write a settings file (`mixenc.json` here, or the one `--config` names) and register it when a repository is outside its folder |
 | `mixenc register [<file>...]` | Register settings files, so that their repositories find them |
 | `mixenc sync [--repo <name>] [--rebuild]` | Mirror the repositories and their outside include folders, write the mirror databases (`--rebuild`: every file anew) |
+| `mixenc profile-db --db <file> --solution <sln> --profile <C|P>` | Write the mirror database of another lazymsbuild configuration (one the editor does not read now) beside the others, for an agent's clangd; the files only it names are mirrored too, nothing is removed, and what the editor reads stays |
 | `mixenc doctor [--limit N]` | Check everything, change nothing |
 | `mixenc doctor --deep [--jobs N] [--update-baseline]` | The deep checks with clangd, against the baseline |
 | `mixenc workspace [<file>] [--dry-run]` | Add mixenc's items to a `.code-workspace` (the settings files: `--config`, repeated) |

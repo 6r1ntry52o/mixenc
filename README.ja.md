@@ -219,6 +219,7 @@ VS Code の Copilot と Copilot CLI は、同じフック（`~/.copilot/hooks/`�
 | `mixenc workspace [<file>] [--dry-run]` | `.code-workspace` に mixenc の項目を足す（設定ファイルは `--config` を繰り返す） |
 | `mixenc where [<path>]` | フォルダやファイルを持つ設定ファイル（無ければ終了コード 1） |
 | `mixenc files [--all]` | UTF-8・ASCII でないファイルと、その判定と状態（拡張が読む） |
+| `mixenc profile-db --db <file> --solution <sln> --profile <C|P>` | エディタが今読んでいない lazymsbuild の構成の写しの DB を、ほかの構成の DB の横に書く（エージェントの clangd 向け）。その構成だけが名指すファイルも写す。何も消さず、エディタが読むものは変えない |
 | `mixenc override <file> <文字コード\|skip>` / `--remove` | ファイルの読み方を決め（上書き表）、すぐその読み方で写す |
 | `mixenc read <file> [--as E] [--start N] [--end M]` | ファイルの本文を、判定どおりか別の文字コードで読んで出す（読み方を比べる） |
 | `mixenc judge <file>...` | ファイルの判定を出す |

@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{RepoPaths, Workspace};
@@ -189,18 +189,7 @@ pub fn sync_repo(ws: &Workspace, repo: &RepoPaths) -> Result<RepoSync> {
         _ => Vec::new(),
     };
     let analysis = db::analyze(&entries, &repo.source);
-
-    let mut external_dirs = analysis.external_dirs.clone();
-    external_dirs.extend(ws.config.external.iter().map(|e| ws.resolve(e).to_string_lossy().into_owned()));
-    let (existing, missing): (Vec<String>, Vec<String>) =
-        db::outermost(external_dirs).into_iter().partition(|d| Path::new(d).is_dir());
-    let external_roots: Vec<Root> = existing
-        .into_iter()
-        .map(|d| Root {
-            mirror: ws.external_root().join(paths::short_name(&d)),
-            source: paths::canonical(Path::new(&d)),
-        })
-        .collect();
+    let (external_roots, missing) = external_roots(ws, &analysis);
 
     let read_as = |abs: &Path| ws.override_for(abs).map(|o| o.read_as);
     let mut files: BTreeSet<String> = git::list_files(&repo.source)?.into_iter().collect();
@@ -237,35 +226,7 @@ pub fn sync_repo(ws: &Workspace, repo: &RepoPaths) -> Result<RepoSync> {
     if let Some(file) = &db_file
         && file.is_file()
     {
-        let (mut mirror_entries, problems) = db::rewrite(&entries, &mapper);
-        // The database may spell a path in another case than the disk; the editor sends the disk's,
-        // and clangd looks the entry up by the path that maps to. Folders are looked up once.
-        let mut folders: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        let mut on_disk = |dir: &str| -> String {
-            folders
-                .entry(paths::key(dir))
-                .or_insert_with(|| {
-                    if Path::new(dir).is_dir() {
-                        paths::display(&paths::canonical(Path::new(dir)))
-                    } else {
-                        dir.to_string()
-                    }
-                })
-                .clone()
-        };
-        for e in &mut mirror_entries {
-            e.directory = on_disk(&e.directory);
-            if paths::is_absolute(&e.file) {
-                let file = paths::normalize(&e.file);
-                if let Some((dir, name)) = file.rsplit_once('\\')
-                    && Path::new(&file).is_file()
-                {
-                    let dir = on_disk(dir);
-                    let name = paths::disk_name(Path::new(&file)).unwrap_or_else(|| name.to_string());
-                    e.file = format!("{dir}\\{name}");
-                }
-            }
-        }
+        let (mirror_entries, problems) = mirror_entries(&entries, &mapper);
         state.db_problems.extend(problems);
         let violations = db::check(&mirror_entries, &mapper);
         let mirror_db = repo.mirror.join("compile_commands.json");
@@ -306,6 +267,111 @@ pub fn sync_repo(ws: &Workspace, repo: &RepoPaths) -> Result<RepoSync> {
     toolchain::scan(&state.toolchain_dirs, &ws.state_dir())?;
 
     Ok(RepoSync { name: repo.name.clone(), repo: repo_outcome, external, state })
+}
+
+/// The include folders outside the repository a database names (and the settings' `external`),
+/// as roots to mirror; and those that do not exist.
+fn external_roots(ws: &Workspace, analysis: &db::Analysis) -> (Vec<Root>, Vec<String>) {
+    let mut external_dirs = analysis.external_dirs.clone();
+    external_dirs.extend(ws.config.external.iter().map(|e| ws.resolve(e).to_string_lossy().into_owned()));
+    let (existing, missing): (Vec<String>, Vec<String>) =
+        db::outermost(external_dirs).into_iter().partition(|d| Path::new(d).is_dir());
+    let roots = existing
+        .into_iter()
+        .map(|d| Root {
+            mirror: ws.external_root().join(paths::short_name(&d)),
+            source: paths::canonical(Path::new(&d)),
+        })
+        .collect();
+    (roots, missing)
+}
+
+/// A database's entries with the mirror's paths, spelled as the disk spells them.
+fn mirror_entries(entries: &[db::Entry], mapper: &Mapper) -> (Vec<db::Entry>, Vec<String>) {
+    let (mut mirror_entries, problems) = db::rewrite(entries, mapper);
+    // The database may spell a path in another case than the disk; the editor sends the disk's,
+    // and clangd looks the entry up by the path that maps to. Folders are looked up once.
+    let mut folders: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut on_disk = |dir: &str| -> String {
+        folders
+            .entry(paths::key(dir))
+            .or_insert_with(|| {
+                if Path::new(dir).is_dir() {
+                    paths::display(&paths::canonical(Path::new(dir)))
+                } else {
+                    dir.to_string()
+                }
+            })
+            .clone()
+    };
+    for e in &mut mirror_entries {
+        e.directory = on_disk(&e.directory);
+        if paths::is_absolute(&e.file) {
+            let file = paths::normalize(&e.file);
+            if let Some((dir, name)) = file.rsplit_once('\\')
+                && Path::new(&file).is_file()
+            {
+                let dir = on_disk(dir);
+                let name = paths::disk_name(Path::new(&file)).unwrap_or_else(|| name.to_string());
+                e.file = format!("{dir}\\{name}");
+            }
+        }
+    }
+    (mirror_entries, problems)
+}
+
+/// What `sync_profile_db` wrote.
+#[derive(Debug, Serialize)]
+pub struct ProfileDb {
+    /// The folder of the configuration's mirror database (clangd's `--compile-commands-dir`).
+    pub dir: String,
+    pub entries: usize,
+    pub written: bool,
+    pub problems: Vec<String>,
+}
+
+/// The mirror database of another configuration — one the editor does not read now — written
+/// beside the others, for an agent's clangd. The files only this configuration names (generated
+/// ones git does not list) and its outside include folders are mirrored too; nothing is removed.
+/// What the editor reads (the mirror's `compile_commands.json`, `.clangd`, `repo.json`) stays.
+pub fn sync_profile_db(
+    ws: &Workspace,
+    repo: &RepoPaths,
+    db_file: &Path,
+    solution: &Path,
+    profile: &str,
+) -> Result<ProfileDb> {
+    if !crate::index::Index::exists(&repo.mirror) {
+        bail!("{} has no mirror yet: sync it first", paths::display(&repo.source));
+    }
+    let entries = db::read(db_file)?;
+    let analysis = db::analyze(&entries, &repo.source);
+    let (external, _missing) = external_roots(ws, &analysis);
+    let read_as = |abs: &Path| ws.override_for(abs).map(|o| o.read_as);
+    let repo_root = Root { source: repo.source.clone(), mirror: repo.mirror.clone() };
+    let mut problems = Vec::new();
+    let extra: Vec<String> = analysis.repo_files.iter().cloned().collect();
+    let outcome = mirror::sync_files(&repo_root, &extra, &read_as)?;
+    problems.extend(outcome.not_mirrored.iter().map(|(file, problem)| format!("{file}: not mirrored ({problem:?})")));
+    for root in &external {
+        let files =
+            fsx::walk(&root.source, &|_| false).with_context(|| format!("listing {}", paths::display(&root.source)))?;
+        mirror::sync(root, files, &read_as)?;
+    }
+    let mut roots = vec![repo_root];
+    roots.extend(external);
+    let mapper = Mapper::new(&roots);
+    let (rewritten, rewrite_problems) = mirror_entries(&entries, &mapper);
+    problems.extend(rewrite_problems);
+    let dir = solution_profile_dir(&repo.mirror, solution, profile);
+    let violations = db::check(&rewritten, &mapper);
+    if !violations.is_empty() {
+        problems.extend(violations.into_iter().map(|v| format!("invariant 6: {v}")));
+        return Ok(ProfileDb { dir: paths::display(&dir), entries: entries.len(), written: false, problems });
+    }
+    let text = serde_json::to_string_pretty(&rewritten)? + "\n";
+    write_if_changed(&repo.mirror.join(STATE_DIR).join("tmp"), &dir.join("compile_commands.json"), text.as_bytes())?;
+    Ok(ProfileDb { dir: paths::display(&dir), entries: entries.len(), written: true, problems })
 }
 
 /// Syncs every repository of the workspace (or the one named).
