@@ -113,6 +113,15 @@ enum Command {
         #[arg(long, conflicts_with = "read_as")]
         remove: bool,
     },
+    /// Mirror a file git does not list (a generated header `.gitignore` hides), or stop (--remove).
+    /// One outside every repository mirrors its folder.
+    Extra {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Take the files out
+        #[arg(long)]
+        remove: bool,
+    },
     /// Print a file's text read as its judgement, or as another encoding (to compare readings)
     Read {
         file: PathBuf,
@@ -606,6 +615,59 @@ fn run(cli: &Cli) -> Result<u8> {
                 place.sync()?;
             }
             println!("{} {}", if changed { "updated" } else { "no entry for" }, ws.display_path(&original));
+            Ok(0)
+        }
+        Command::Extra { files, remove } => {
+            let abs: Vec<PathBuf> = files
+                .iter()
+                .map(|f| {
+                    paths::canonical(
+                        &std::path::absolute(if f.is_absolute() { f.clone() } else { dir.join(f) })
+                            .unwrap_or_else(|_| f.clone()),
+                    )
+                })
+                .collect();
+            let ws = (if cli.configs.is_empty() { None } else { workspace(cli, &dir).ok() })
+                .or_else(|| mixenc::locate::find(&abs[0], None).map(|place| place.ws))
+                .or_else(|| workspace(cli, &dir).ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{} is not in a folder a settings file mirrors", paths::display(&abs[0]))
+                })?;
+            for path in &abs {
+                if !*remove && !path.is_file() {
+                    anyhow::bail!("{} is not a file", paths::display(path));
+                }
+                let changed = config::set_extra(&ws, path, !*remove)?;
+                println!(
+                    "{} {}",
+                    match (changed, *remove) {
+                        (true, false) => "added",
+                        (true, true) => "removed",
+                        (false, false) => "already in",
+                        (false, true) => "no entry for",
+                    },
+                    ws.display_path(path)
+                );
+            }
+            // Mirror (or drop) the files at once: the repositories they are in sync again.
+            let ws = Workspace::load_file(&ws.path)?;
+            let repos = ws.repos();
+            let mut names: Vec<&str> = abs
+                .iter()
+                .filter_map(|p| {
+                    repos.iter().find(|r| paths::is_under(&p.to_string_lossy(), &r.source.to_string_lossy()))
+                })
+                .map(|r| r.name.as_str())
+                .collect();
+            if names.len() < abs.len() {
+                // A file outside every repository: its folder joins every repository's roots.
+                names = repos.iter().map(|r| r.name.as_str()).collect();
+            }
+            names.sort();
+            names.dedup();
+            for name in names {
+                sync::sync(&ws, Some(name))?;
+            }
             Ok(0)
         }
         Command::Read { file, read_as, start, end } => {

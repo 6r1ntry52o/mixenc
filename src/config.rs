@@ -44,6 +44,11 @@ pub struct Config {
     /// Include folders outside the repositories to mirror, besides those the databases name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external: Vec<String>,
+    /// Files git does not list to mirror too (a generated header a source includes that
+    /// `.gitignore` hides): relative to the workspace with `/`, or absolute. One outside every
+    /// repository mirrors its folder, as `external` does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<String>,
     /// Encodings a person decided, by path: relative to the workspace with `/`, or absolute for a
     /// file outside it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -367,6 +372,30 @@ impl Workspace {
         self.overrides.values().map(|(path, o)| (path.as_str(), self.resolve(path), o))
     }
 
+    /// The `extra` files under `repo` (relative to it with `/`).
+    pub fn extra_under(&self, repo: &Path) -> Vec<String> {
+        let repo = repo.to_string_lossy();
+        self.config
+            .extra
+            .iter()
+            .filter_map(|e| paths::rest_under(&self.resolve(e).to_string_lossy(), &repo))
+            .filter(|rest| !rest.is_empty())
+            .map(|rest| rest.replace('\\', "/"))
+            .collect()
+    }
+
+    /// The folders of the `extra` files outside every repository.
+    pub fn extra_outside_dirs(&self) -> Vec<String> {
+        let repos = self.repos();
+        self.config
+            .extra
+            .iter()
+            .map(|e| self.resolve(e))
+            .filter(|abs| !repos.iter().any(|r| paths::is_under(&abs.to_string_lossy(), &r.source.to_string_lossy())))
+            .filter_map(|abs| abs.parent().map(|d| d.to_string_lossy().into_owned()))
+            .collect()
+    }
+
     /// How `mixenc.json` names a file: relative to the workspace with `/`, else absolute.
     pub fn display_path(&self, abs: &Path) -> String {
         let s = abs.to_string_lossy();
@@ -413,6 +442,7 @@ pub fn init(init: &Init) -> Result<PathBuf> {
             .map(|path| Repo { path: from_dir(path), name: None, mirror: None, db: None })
             .collect(),
         external: Vec::new(),
+        extra: Vec::new(),
         overrides: BTreeMap::new(),
         clangd: None,
     };
@@ -590,6 +620,32 @@ pub fn set_override(ws: &Workspace, abs: &Path, read_as: Option<ReadAs>, judged:
     crate::fsx::write_replace(&ws.root, &file, text.as_bytes(), false)
         .with_context(|| format!("writing {}", paths::display(&file)))?;
     Ok(changed)
+}
+
+/// Adds `abs` to the `extra` files (or takes it out); whether the file changed.
+pub fn set_extra(ws: &Workspace, abs: &Path, add: bool) -> Result<bool> {
+    let file = ws.file();
+    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", paths::display(&file)))?;
+    let mut config: Config =
+        serde_json::from_str(&text).with_context(|| format!("reading {}", paths::display(&file)))?;
+    let wanted = paths::key(&abs.to_string_lossy());
+    let before = config.extra.len();
+    config.extra.retain(|e| paths::key(&paths::absolute(&ws.root.to_string_lossy(), e)) != wanted);
+    let mut changed = config.extra.len() != before;
+    if add {
+        config.extra.push(ws.display_path(abs));
+        config.extra.sort();
+        changed = !changed;
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let text = serde_json::to_string_pretty(&config)?
+        + "
+";
+    crate::fsx::write_replace(&ws.root, &file, text.as_bytes(), false)
+        .with_context(|| format!("writing {}", paths::display(&file)))?;
+    Ok(true)
 }
 
 fn relative_to(root: &Path, p: &str) -> String {

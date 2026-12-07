@@ -194,6 +194,7 @@ pub fn sync_repo(ws: &Workspace, repo: &RepoPaths) -> Result<RepoSync> {
     let read_as = |abs: &Path| ws.override_for(abs).map(|o| o.read_as);
     let mut files: BTreeSet<String> = git::list_files(&repo.source)?.into_iter().collect();
     files.extend(analysis.repo_files.iter().cloned());
+    files.extend(ws.extra_under(&repo.source));
     let repo_root = Root { source: repo.source.clone(), mirror: repo.mirror.clone() };
     let repo_outcome = mirror::sync(&repo_root, files.into_iter().collect(), &read_as)?;
 
@@ -274,6 +275,7 @@ pub fn sync_repo(ws: &Workspace, repo: &RepoPaths) -> Result<RepoSync> {
 fn external_roots(ws: &Workspace, analysis: &db::Analysis) -> (Vec<Root>, Vec<String>) {
     let mut external_dirs = analysis.external_dirs.clone();
     external_dirs.extend(ws.config.external.iter().map(|e| ws.resolve(e).to_string_lossy().into_owned()));
+    external_dirs.extend(ws.extra_outside_dirs());
     let (existing, missing): (Vec<String>, Vec<String>) =
         db::outermost(external_dirs).into_iter().partition(|d| Path::new(d).is_dir());
     let roots = existing
@@ -350,7 +352,8 @@ pub fn sync_profile_db(
     let read_as = |abs: &Path| ws.override_for(abs).map(|o| o.read_as);
     let repo_root = Root { source: repo.source.clone(), mirror: repo.mirror.clone() };
     let mut problems = Vec::new();
-    let extra: Vec<String> = analysis.repo_files.iter().cloned().collect();
+    let mut extra: Vec<String> = analysis.repo_files.iter().cloned().collect();
+    extra.extend(ws.extra_under(&repo.source));
     let outcome = mirror::sync_files(&repo_root, &extra, &read_as)?;
     problems.extend(outcome.not_mirrored.iter().map(|(file, problem)| format!("{file}: not mirrored ({problem:?})")));
     for root in &external {

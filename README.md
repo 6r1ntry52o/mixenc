@@ -318,6 +318,7 @@ answered from a symbol to its callers and callees with the originals' paths.
 | `mixenc where [<path>]` | The settings file that holds a folder or file (exit code 1 when none does) |
 | `mixenc files [--all]` | The files that are not plain UTF-8 or ASCII, with judgement and state (what the extension reads) |
 | `mixenc override <file> <encoding\|skip>` / `--remove` | Decide how a file is read (the override table) and mirror it so at once |
+| `mixenc extra <file>...` / `--remove` | Mirror files git does not list (the `extra` table), or stop, at once |
 | `mixenc read <file> [--as E] [--start N] [--end M]` | A file's text, read as judged or as another encoding (to compare readings) |
 | `mixenc judge <file>...` | Print the judgement of files |
 | `mixenc clangd [args]...` | The clangd entry (every argument goes on to clangd) |
@@ -349,6 +350,7 @@ absolute.
     { "path": "C:/src/cloneA" }
   ],
   "external": ["C:/Vendor/SDK/include"],
+  "extra": ["C:/src/cloneA/gen/version_gen.h"],
   "overrides": {
     "C:/src/cloneA/src/old.h": { "as": "cp932", "judged": "ambiguous-cp932-euc-jp" },
     "C:/src/cloneA/data/table.bin": { "as": "skip" }
@@ -364,6 +366,9 @@ absolute.
   default: lazymsbuild's, else the repository's root). Documents (a Wiki, a vault) are folders of
   the `.code-workspace`, not of the settings file; an older file's `wiki` is ignored.
 - `external`: include folders outside the repositories to mirror besides those the databases name.
+- `extra`: files git does not list to mirror too, such as a generated header `.gitignore` hides
+  that a source includes (without it, the include is not found in the mirror). One outside every
+  repository mirrors its folder, as `external` does.
 - `overrides`: what a person decided for a file the judgement could not (or got wrong): an encoding
   to read it as, or `skip`. `judged` records the judgement at the time; the doctor lists the
   override once it changes.

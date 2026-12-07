@@ -345,3 +345,34 @@ fn another_configurations_mirror_database_leaves_the_editors_as_it_is() {
     assert_eq!(fs::read(s.mirror("compile_commands.json")).unwrap(), editors, "the editor's database stays");
     assert_eq!(fs::read(s.mirror(".mixenc/repo.json")).unwrap(), state, "repo.json stays");
 }
+
+#[test]
+fn an_extra_file_git_ignores_is_mirrored_until_it_is_taken_out() {
+    let s = Sample::new();
+    // A generated header .gitignore hides, in CP932: git does not list it, so it is not mirrored.
+    common::write(&s.repo.join(".gitignore"), b"gen/\ncompile_commands.json\n");
+    common::write(&s.repo.join("gen/version_gen.h"), &common::sjis("// 表示\n#define V 1\n"));
+    let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&s.repo).status().unwrap();
+    assert!(git(&["add", "-A"]).success());
+    ok(s.mixenc(&s.ws, &["sync"], None));
+    let mirrored = s.mirror("gen/version_gen.h");
+    assert!(!mirrored.exists(), "an ignored file is not mirrored by itself");
+
+    let out = ok(s.mixenc(&s.ws, &["extra", "repos/r1/gen/version_gen.h"], None));
+    assert!(out.contains("added"), "{out}");
+    assert_eq!(fs::read_to_string(&mirrored).unwrap(), "// 表示\n#define V 1\n");
+    let settings: Value = serde_json::from_str(&fs::read_to_string(s.ws.join("mixenc.json")).unwrap()).unwrap();
+    assert_eq!(settings["extra"], json!(["repos/r1/gen/version_gen.h"]));
+    // A second add changes nothing; a later sync keeps it.
+    assert!(ok(s.mixenc(&s.ws, &["extra", "repos/r1/gen/version_gen.h"], None)).contains("already in"));
+    ok(s.mixenc(&s.ws, &["sync"], None));
+    assert!(mirrored.is_file());
+
+    let out = ok(s.mixenc(&s.ws, &["extra", "--remove", "repos/r1/gen/version_gen.h"], None));
+    assert!(out.contains("removed"), "{out}");
+    assert!(!mirrored.exists(), "taken out, it leaves the mirror");
+    let settings: Value = serde_json::from_str(&fs::read_to_string(s.ws.join("mixenc.json")).unwrap()).unwrap();
+    assert!(settings.get("extra").is_none());
+    // A file that is not there is refused.
+    assert!(!s.mixenc(&s.ws, &["extra", "repos/r1/gen/none.h"], None).status.success());
+}
